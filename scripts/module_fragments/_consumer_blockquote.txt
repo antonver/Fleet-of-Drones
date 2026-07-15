@@ -1,0 +1,2 @@
+
+> **Strategy A (`!assigned`):** если не коммитить offset, consumer «застрянет» на сообщении, пока не появится дрон — вся партиция встанет. Поэтому кладём заказ в **pending** (`EnqueuePending`) и **коммитим** offset: at-least-once гарантирует, что при crash после commit но до assign мы переиграем событие из Kafka или pending retry-loop. Идемпотентность по `order_id` / `event_id` обязательна.

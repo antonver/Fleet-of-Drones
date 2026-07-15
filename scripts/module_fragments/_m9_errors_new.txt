@@ -1,0 +1,9 @@
+| Симптом | Причина |
+|---|---|
+| Пустая `drone_telemetry` | JSON поля не совпадают с Kafka message |
+| Дубли в CH | пересоздал MV без нового consumer group; at-least-once Kafka — см. раздел про дедуп |
+| `order_events` только created | не подключён `order-status.v1` engine |
+| CH не читает Kafka | неверный bootstrap host в k8s |
+| Запрос «висит», читает весь месяц | нет `event_date` в `WHERE` — нет partition pruning |
+| `avg()` по дублям завышен/занижен | телеметрия: обычно ок; заказы — `count(DISTINCT order_id)` или `ReplacingMergeTree` |
+| Пустой join с погодой в модуле 10 | не заполнен `weather_events` или нет `city_zone` в `parkings_dim` |

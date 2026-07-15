@@ -1,0 +1,61 @@
+3. Напиши 3 аналитических запроса своими руками (не копируя пример): (а) среднее время доставки заказа по часам суток; (б) доля `failed` миссий к общему числу; (в) топ-3 паркинга по числу исходящих заказов за день.
+4. Добавь таблицу `weather_events` (пока с фейковыми/захардкоженными данными — реальный ingest через Airflow в [модуле 10](#модуль-10-airflow--pyspark-ночной-etl)): `city_zone, temp_c, wind_ms, precipitation_mm, ts`. DDL и паттерн без Kafka — в теории выше. Она понадобится для ML-модуля.
+5. *(Stretch)* TTL уже в схеме выше (`TTL event_date + INTERVAL 30 DAY DELETE`).
+
+#### Подсказки к запросам (скелеты, не готовые ответы)
+
+Собери запросы сам; ниже — структура и таблицы, без полного copy-paste.
+
+**(а) Среднее время доставки по часам суток**
+
+- Источник: `drone_events`, `event_type = 'delivered'`.
+- Длительность: `JSONExtractInt(payload, 'flight_duration_sec')` или поле из payload (см. [Приложение F](#приложение-f-что-именно-слать-в-kafka-от-дронов)).
+- Группировка: `toHour(ts)` или `toStartOfHour(ts)`.
+- Скелет:
+
+```sql
+SELECT
+    toHour(ts) AS hour_of_day,
+    avg( /* извлеки duration_sec из payload */ ) AS avg_delivery_sec,
+    count() AS deliveries
+FROM drone_events
+PREWHERE event_type = 'delivered'
+WHERE event_date = today()
+GROUP BY hour_of_day
+ORDER BY hour_of_day;
+```
+
+**(б) Доля failed миссий**
+
+- Числитель: `countIf(event_type = 'mission_failed')` в `drone_events`.
+- Знаменатель: все «завершённые» миссии — `mission_failed` + `delivered` (или добавь `mission_started` как знаменатель «попыток» — зафиксируй определение в комментарии к запросу).
+- Скелет:
+
+```sql
+SELECT
+    countIf(event_type = 'mission_failed') AS failed,
+    countIf(event_type IN ('mission_failed', 'delivered')) AS finished,
+    failed / finished AS failure_rate
+FROM drone_events
+WHERE event_date >= today() - 7;
+```
+
+**(в) Топ-3 паркинга по исходящим заказам за день**
+
+- Источник: `order_events`, `event_type = 'OrderCreated'` (или `status = 'created'`).
+- Поле: `pickup_parking_id`; отфильтруй `IS NOT NULL`.
+- Скелет:
+
+```sql
+SELECT
+    pickup_parking_id,
+    count() AS orders_created
+FROM order_events
+PREWHERE event_type = 'OrderCreated'
+WHERE event_date = today()
+GROUP BY pickup_parking_id
+ORDER BY orders_created DESC
+LIMIT 3;
+```
+
+Перед сдачей прогони каждый запрос через `EXPLAIN indexes = 1` и убедись, что есть фильтр по `event_date`.

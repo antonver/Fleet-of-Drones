@@ -1,0 +1,44 @@
+**Операционные заметки:**
+- У каждого Kafka Engine — **уникальный** `kafka_group_name` (иначе конкуренция за партиции).
+- `kafka_skip_broken_messages` — не валить consumer на одном битом JSON.
+- Producer телеметрии — **Dispatcher** (см. [Приложение F](#приложение-f-что-именно-слать-в-kafka-от-дронов)), не dronesim напрямую.
+
+**Ops: health SQL (`system.kafka_consumers`, `system.parts`)**
+
+Kafka Engine не виден в обычном `SHOW TABLES` как «живой lag» — смотри системные таблицы:
+
+```sql
+-- Consumer lag и ошибки по каждому Kafka Engine
+SELECT
+    database,
+    table,
+    consumer_id,
+    assignments.topic AS topic,
+    assignments.partition_id AS partition,
+    assignments.current_offset AS offset,
+    last_exception,
+    num_messages_read
+FROM system.kafka_consumers
+FORMAT Vertical;
+
+-- Размер и возраст parts на диске (много мелких parts → тормозит merge)
+SELECT
+    table,
+    partition,
+    count() AS parts_count,
+    sum(rows) AS total_rows,
+    formatReadableSize(sum(bytes_on_disk)) AS size
+FROM system.parts
+WHERE database = currentDatabase() AND active
+GROUP BY table, partition
+ORDER BY parts_count DESC;
+```
+
+| Симптом в `system.kafka_consumers` | Действие |
+|---|---|
+| `last_exception` про JSON / type | сверь поля с [Приложением F](#приложение-f-что-именно-слать-в-kafka-от-дронов) |
+| `num_messages_read` не растёт | bootstrap host, ACL, пустой топик |
+| offset стоит, а в MergeTree пусто | MV отсутствует или `SELECT` из Kafka Engine без цепочки в target |
+| много `parts_count` на партицию | нормально под нагрузкой; при >100 — `OPTIMIZE TABLE ... PARTITION` (учебно) |
+
+Полная карта consumer groups и колонок — [Приложение G](#приложение-g-clickhouse-итоговая-схема).

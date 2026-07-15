@@ -1,0 +1,12 @@
+### KRaft vs ZooKeeper (перед деплоем)
+
+С Kafka 3.3+ metadata может жить в **KRaft** (встроенный Raft-quorum) вместо отдельного **ZooKeeper**. Strimzi 0.40+ умеет кластеры `Kafka` в режиме KRaft; в учебном Kind часто остаётся пример с `zookeeper:` для совместимости со старыми туториалами.
+
+| | ZooKeeper mode | KRaft mode |
+|---|---|---|
+| Операции | ещё один StatefulSet ZK | меньше moving parts |
+| Версии Kafka | legacy путь | рекомендуемый путь в новых инсталляциях |
+| Учебный compose | часто без ZK (KRaft image) | сверь `docker-compose.dev.yaml` |
+
+Для курса важно не режим metadata, а **топики, группы, acks, commit** — поведение consumer одинаковое. В проде при новом кластере выбирай **KRaft** по документации Strimzi для твоей версии оператора.
+

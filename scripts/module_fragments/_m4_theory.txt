@@ -1,0 +1,171 @@
+### Теория
+
+Ты задавал вопрос «очередь vs Kafka, или всё в одном» — ниже ментальная модель, которую держи в голове весь курс. Kafka — **распределённый commit log**, а не классическая очередь (RabbitMQ / SQS / Celery broker).
+
+#### Ментальная модель (одна таблица)
+
+| Объект Kafka | Аналог в голове | Что важно для drone-delivery |
+|---|---|---|
+| **Topic** | именованный журнал событий | `orders.v1`, `order-status.v1` — разные потоки смысла |
+| **Partition** | упорядоченная «полоска» журнала | ключ `order_id` → все события одного заказа в одной партиции |
+| **Offset** | номер строки в партиции | consumer запоминает, до куда дочитал (commit offset) |
+| **Consumer group** | командный пул воркеров | `dispatcher-group` — N реплик Dispatcher делят партиции |
+| **Retention** | TTL журнала | сообщения **не исчезают** после ack — их могут читать другие группы |
+| **Lag** | отставание группы | главный сигнал «Dispatcher не успевает» |
+
+#### Очередь vs Kafka (когда путают)
+
+| | Классическая очередь (RabbitMQ, SQS) | Kafka |
+|---|---|---|
+| После ack | сообщение обычно **удаляется** | запись **остаётся** до retention |
+| Несколько подписчиков | fan-out через exchange / отдельные очереди | **независимые consumer groups** на одном топике |
+| Порядок | в одной очереди FIFO | FIFO **только внутри партиции** |
+| Replay | сложно / отдельные DLQ | можно перечитать с offset (новая группа, смена offset) |
+| Типичный кейс | task queue, RPC-over-queue | event log, stream processing, аналитика |
+
+В нашем курсе **одна Kafka** вместо «очередь заказов + шина аналитики»: Dispatcher и ClickHouse Kafka Engine читают `orders.v1` **разными consumer groups** — без дублирования брокера.
+
+#### Топики, партиции, consumer groups
+
+- **Партиционирование**: топик `orders.v1` делим на N партиций (например 6). Ключ сообщения — `order_id`. Kafka гарантирует порядок **внутри партиции** — если для заказа будет `OrderCreated`, потом `OrderCancelled`, они попадут в одну партицию и обработаются по порядку.
+- **Consumer group** = логический пул воркеров с **одним group id**. Kafka назначает каждую партицию **ровно одному** активному consumer в группе. Масштабируешь Dispatcher до `min(N_replicas, N_partitions)` — встроенный load balancing.
+- **Разные группы** на одном топике не конкурируют: `dispatcher-group` и `clickhouse-orders` оба читают `orders.v1`, каждая со своим offset.
+
+Топики курса:
+
+| Топик | Партиции | Ключ | Producer | Consumer(s) |
+|---|---|---|---|---|
+| `orders.v1` | 6 | `order_id` | Backend API (outbox relay) | Dispatcher; ClickHouse Kafka Engine |
+| `order-status.v1` | 6 | `order_id` | Dispatcher | Backend API (`backend-order-status`) |
+| `drone.telemetry.v1` | 12 | `drone_id` | **Dispatcher** (из gRPC) | ClickHouse Kafka Engine |
+| `drone.events.v1` | 6 | `drone_id` | Dispatcher | ClickHouse, Dispatcher (реестр) |
+| `orders.v1.dlq` | 3 | `order_id` | Dispatcher / relay | ручной разбор, replay |
+
+Подробнее по группам и заголовкам — [Приложение B](#приложение-b-kafka-топики-события-заголовки). Что слать от дронов после gRPC — [Приложение F](#приложение-f-что-именно-слать-в-kafka-от-дронов).
+
+#### Rebalance: что ломается при scale up/down
+
+Когда в consumer group **появляется или уходит** инстанс (деплой, crash, HPA), координатор группы запускает **rebalance**: партиции **отзываются** у старых consumer и **назначаются** заново.
+
+| Фаза | Что видит приложение | Риск |
+|---|---|---|
+| Revoke | consumer перестаёт читать часть партиций | долгий handler без commit → повтор после reassignment |
+| Assign | новая партиция на этом инстансе | `StartOffset` / committed offset определяет, с чего читать |
+| Steady | снова по одной партиции на consumer в группе | lag должен падать |
+
+**Правила для курса:**
+
+1. **Короткий handler** + commit после успеха — rebalance не должен длиться минутами.
+2. **Идемпотентность** — после rebalance at-least-once доставит дубликаты; `event_id` + `order_id` в реестре.
+3. **Не блокируй партицию** ожиданием дрона: strategy A (ниже в примере consumer) — commit + pending queue.
+
+Практика rebalance — задание [4A.6](#4a6--две-consumer-group-и-rebalance) (две группы на одном топике).
+
+#### EDA: хореография (кто кого будит)
+
+Event-Driven Architecture здесь — **хореография**: нет центрального оркестратора, сервисы реагируют на события в Kafka.
+
+```mermaid
+sequenceDiagram
+    participant C as Клиент
+    participant B as Backend API
+    participant K as Kafka
+    participant D as Dispatcher
+    participant Dr as Drone (gRPC)
+    participant CH as ClickHouse Engine
+
+    C->>B: POST /api/v1/orders
+    B->>B: tx: order + outbox
+    B-->>C: 202 + order_id
+    B->>K: orders.v1 OrderCreated
+    K->>D: consumer group dispatcher-group
+    D->>D: FindDrone / pending
+    D->>Dr: gRPC Mission
+    D->>K: order-status.v1 assigned
+    K->>B: backend-order-status
+    B->>B: UPDATE orders.status
+    C->>B: GET /orders/{id} (poll)
+    K->>CH: отдельная group — аналитика
+    Dr->>D: Telemetry (stream)
+    D->>K: drone.telemetry.v1
+```
+
+#### Семантика доставки: at-least-once и «exactly-once» (3 слоя)
+
+В проде почти всегда строят **at-least-once** + идемпотентные consumer. «Exactly-once end-to-end» — три **независимых** слоя; на курсе сознательно не включаем все три.
+
+| Слой | Механизм | В курсе |
+|---|---|---|
+| **1. Producer → брокер** | `acks=all`, идемпотентный producer (PID + sequence) | `RequireAll` в `kafka.Writer` |
+| **2. Брокер → consumer** | commit offset **после** успешной обработки | manual `CommitMessages` в примерах |
+| **3. Consumer → побочные эффекты** | идемпотентная запись в БД / dedup по `event_id` | Dispatcher + Backend status consumer |
+
+**Почему не EOS везде:** transactional consume-process-produce в Kafka + 2PC с Postgres — дорого в операциях и отладке. **Outbox + relay + dedup** даёт тот же пользовательский опыт при меньшей сложности.
+
+#### Эволюция схемы (JSON `schema_version`)
+
+| Изменение | Совместимо? | Действие |
+|---|---|---|
+| Новое **опциональное** поле | да (backward) | bump `schema_version`, старые consumer игнорируют |
+| Новое **обязательное** поле без default | нет | новая версия события / топик `.v2` |
+| Переименование поля | нет | dual-write период или `.v2` |
+| Удаление поля | осторожно | consumer должны не требовать поле |
+| Смена типа (`int` → `string`) | нет | `.v2` + миграция |
+
+Старт курса: **JSON + `schema_version`** в payload. Апгрейд до Avro + Schema Registry — модуль 14 / задание 4B.
+
+#### Когда **не** использовать Kafka (чеклист)
+
+- [ ] Нужна **task queue** с ack-and-delete и сложной маршрутизацией по типу задачи → RabbitMQ / SQS проще.
+- [ ] Объём **< сотен сообщений в день**, один consumer — Postgres outbox + cron может хватить.
+- [ ] Жёсткая **синхронная** связь request-response без eventual consistency.
+- [ ] Сообщения **< 1 KB**, latency p99 < 10 ms критична — брокер добавляет ms–десятки ms.
+- [ ] Команда не готова к **consumer lag, rebalance, idempotency** — сначала упрости пайплайн.
+- [ ] Нет потребности в **replay** и нескольких независимых подписчиках на один поток.
+
+Если сомневаешься — в drone-delivery Kafka оправдана: несколько сервисов, аналитика, replay для ML, масштаб Dispatcher.
+
+#### DLQ и повторы
+
+| Ситуация | Поведение | Куда |
+|---|---|---|
+| Poison JSON (3+ parse fail) | republish с `x-retry-count` → затем DLQ | `orders.v1.dlq` |
+| Инфра-ошибка handler (`err != nil`) | **не коммитить** offset | retry at-least-once |
+| Дронов нет (`!assigned`) | strategy A: pending + **commit** | см. пример consumer |
+| Дубликат `OrderCreated` | skip по `event_id` / статусу заказа | — |
+
+Заголовок `x-retry-count` — см. [Приложение B](#заголовки-сообщений-всегда-добавляй).
+
+#### Идемпотентность (таблица по сервисам)
+
+| Компонент | Ключ dedup | Правило |
+|---|---|---|
+| Outbox relay | `outbox_events.id` / `published_at` | не публиковать дважды одну строку |
+| Payload | **`event_id`** (UUID на событие) | consumer хранит seen set или проверяет статус заказа |
+| Dispatcher `TryAssign` | `order_id` + реестр | уже `assigned` → skip |
+| Backend `order-status` | `order_id` + порядок статусов | не откатывать `delivered` → `assigned` |
+
+### Если ты из Python (Celery / RabbitMQ)
+
+| Kafka | Celery / RabbitMQ | Практический нюанс |
+|---|---|---|
+| Topic | Exchange + routing key | один топик = один поток доменных событий |
+| Partition | очередь с ordering внутри | ключ `order_id` как `routing_key` |
+| Consumer group | несколько воркеров на одну очередь | rebalance ≈ перераспределение воркеров |
+| Retention log | сообщения исчезают после ack | можно переиграть историю для ML |
+| Offset commit | ack после выполнения task | manual commit = `task_acks_late=True` |
+| Outbox relay | `on_commit` + `apply_async` | outbox переживает crash между БД и брокером |
+| DLQ | `task_reject` / dead letter exchange | `orders.v1.dlq` + header `x-retry-count` |
+
+Формат сообщений — **JSON + `schema_version`** на старте (Avro — опциональный апгрейд). В каждом событии заказа добавляй **`event_id`** — уникальный UUID вставки в outbox (dedup при at-least-once).
+
+#### Чеклист «понял теорию»
+
+- [ ] Могу объяснить, почему Kafka — log, а не очередь, и зачем retention.
+- [ ] Знаю, что порядок гарантирован **только в партиции**, и почему ключ = `order_id`.
+- [ ] Понимаю, зачем **две consumer groups** читают один топик без конфликта offset.
+- [ ] Могу описать rebalance и почему handler должен быть коротким.
+- [ ] Различаю 3 слоя EOS и почему курс на at-least-once + idempotency.
+- [ ] Знаю, когда Kafka — плохой выбор (чеклист выше).
+- [ ] Понимаю strategy A для `!assigned`: pending + commit, не блокировать партицию.
+- [ ] Могу назвать роль `event_id`, DLQ и заголовка `x-retry-count`.

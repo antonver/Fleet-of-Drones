@@ -1,0 +1,6 @@
+    if !assigned {
+        // Strategy A: дронов нет — не блокируем партицию; заказ уходит в pending (модуль 5)
+        dispatcher.pending.EnqueuePending(ev)
+        _ = r.CommitMessages(ctx, m)
+        continue
+    }

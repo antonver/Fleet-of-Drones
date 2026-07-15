@@ -1,0 +1,42 @@
+## Сквозной сценарий: от клика до ML (когда всё собрано)
+
+Пройди **один раз** после **модуля 12**. Шаги 11–12 — после **модуля 11**. Шаги 13–15 — **stress** (модуль 13 + [модуль 14](#модуль-14-roadmap-расширений)); без них MVP считается пройденным, с ними — «готов к capstone».
+
+### Happy path (шаги 1–12)
+
+1. **Клиент** открывает `http://drone.local:8080/catalog` (или `localhost:5173` + vite proxy), логинится.
+2. Выбирает товар на паркинге «North Hub», кликает точку доставки на карте.
+3. `POST /api/v1/orders` → **202**, `order_id` сохранён.
+4. Postgres: `orders.status = created`, outbox → relay → **Kafka `orders.v1`**.
+5. **Dispatcher**: `FindDrone` → gRPC `Mission` → `order-status.v1` (`assigned`).
+6. **Backend** consumer: `orders.status = assigned`.
+7. **Drone sim**: FSM, Telemetry → Dispatcher → `drone.telemetry.v1`.
+8. ClickHouse: `SELECT count() FROM drone_telemetry` растёт.
+9. `delivered` → Postgres.
+10. **Фронт**: «Доставлено».
+
+*(После модуля 11)*
+
+11. **Airflow** DAG: Spark → train → модель в `/models`.
+12. `GET /api/v1/parkings/{id}/demand-forecast` — прогноз на завтра 18:00.
+
+### Stress path (шаги 13–15, после модуля 13)
+
+13. **Chaos — kill Dispatcher** (см. [мини-задание G](#модуль-14-roadmap-расширений)): создай второй заказ, дождись `assigned`, `kubectl delete pod -l app=dispatcher`. Checkpoint: заказ доходит до `delivered`, consumer lag в Grafana возвращается к ~0.
+14. **Отмена в `assigned`**: сразу после `assigned` вызови `POST /api/v1/orders/{id}/cancel`. В MVP ожидай **409** `order_not_cancellable` — это корректно. После [мини-задания H](#модуль-14-roadmap-расширений) повтори: статус `cancelled`, сток восстановлен.
+15. **DLQ** (см. [мини-задание C](#модуль-14-roadmap-расширений)): отправь poison message в `orders.v1` (`echo 'not-json' | kcat ...`). Checkpoint: сообщение в `orders.v1.dlq`, следующий валидный заказ обрабатывается — партиция не «залипла».
+
+### Где искать, если сломалось
+
+| Симптом | Смотри |
+|---|---|
+| stuck в `created` | outbox relay, `orders.v1`, consumer lag dispatcher |
+| stuck в `assigned` | gRPC dispatcher/dronesim, `Mission` дошла? |
+| после kill Dispatcher заказ потерян | consumer group offset, идемпотентность `OrderCreated` |
+| cancel в assigned — 409 | ожидаемо в MVP; Saga — мини-задание H |
+| poison не в DLQ | `publishToDLQ`, топик `orders.v1.dlq`, `x-retry-count` |
+| нет телеметрии в CH | JSON vs Kafka Engine, `drone.telemetry.v1` |
+| ML пустой | `demand_hourly_agg`, synthetic generator |
+
+---
+

@@ -1,0 +1,3 @@
+
+6. **4A.6 — две consumer group и rebalance:** подними второй debug-consumer с **другим** `GroupID` на `orders.v1` — оба должны получать все новые сообщения независимо. Затем запусти **две** реплики с одним `dispatcher-group`, сделай `kubectl rollout restart` / kill одного процесса и посмотри в `kafka-consumer-groups.sh --describe`, как партиции переехали; убедись, что после rebalance нет «вечного» lag на одной партиции.
+7. **4A.7 — идемпотентность под нагрузкой:** сымитируй duplicate `OrderCreated` (повторная публикация с тем же `event_id` или replay без commit) — Dispatcher и Backend не должны создавать второе назначение / откат статуса. Зафиксируй в логах `skip duplicate event_id=…`.

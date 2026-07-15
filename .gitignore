@@ -1,0 +1,33 @@
+# Environment
+.env
+.env.local
+*.env
+
+# Go
+go.sum
+*.out
+*.test
+*.o
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Build
+bin/
+dist/
+build/
+course-ui/node_modules/
+course-ui/dist/
+.course-progress.json
+
+# Binaries for programs and plugins
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib

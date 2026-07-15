@@ -1,0 +1,18 @@
+## Приложение B. Kafka: топики, события, заголовки
+
+Канонический справочник контрактов Kafka для курса: топики заказов и статусов, заголовки, JSON payload. События телеметрии и жизненного цикла дрона (что публиковать после gRPC) — в [Приложении F](#приложение-f-что-именно-слать-в-kafka-от-дронов); не дублируй здесь поля `drone.telemetry.v1` / `drone.events.v1`.
+
+### Consumer groups (итоговая таблица)
+
+| Group ID | Топик(и) | Сервис / компонент | Назначение |
+|---|---|---|---|
+| `dispatcher-group` | `orders.v1` | Dispatcher | назначение дронов, pending retry |
+| `backend-order-status` | `order-status.v1` | Backend API | синхронизация `orders.status` в Postgres |
+| `clickhouse-orders-v1` | `orders.v1` | ClickHouse Kafka Engine | OLAP `order_events` |
+| `clickhouse-telemetry` | `drone.telemetry.v1` | ClickHouse | сырые точки телеметрии |
+| `clickhouse-drone-events` | `drone.events.v1` | ClickHouse | mission / lifecycle events |
+| *(ops / debug)* | любой | `kcat`, debug consumer | ручная отладка, **не** production group |
+
+> Одна consumer group = один «курсор» по каждой партиции. Новая группа с `StartOffset: FirstOffset` перечитает retention — осторожно в shared dev-кластере.
+
+### Топики (итоговая таблица)

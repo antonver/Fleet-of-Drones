@@ -1,0 +1,532 @@
+cd "/Users/antonver/Drone fleet" && python3 << 'PYEOF'
+from pathlib import Path
+
+path = Path("drone-delivery-course.md")
+text = path.read_text(encoding="utf-8")
+
+# --- Module 6 theory replacement ---
+old_theory = """## Модуль 6. gRPC-протокол Dispatcher ↔ Drone
+
+### Теория
+
+Ты выбрал gRPC для коммуникации Dispatcher↔Drone — это правильный выбор: связь долгоживущая, двунаправленная (дрон должен и получать команды, и постоянно слать телеметрию), и внутри кластера (сервис-сервис), где нет смысла платить накладные расходы REST/JSON.
+
+Используем **bidirectional streaming RPC**: дрон открывает один stream к Dispatcher при старте и держит его открытым всё время жизни. По stream в одну сторону — команды (`Mission`, `ReturnToBase`, `Ack`), в другую — `Telemetry` и `MissionEvent` (`picked_up` / `delivered` / `failed`).
+
+Почему один bidi-stream, а не два отдельных unary RPC ("отправить команду" + "получить телеметрию")? Потому что: (а) unary-RPC для непрерывной телеметрии means открывать/закрывать соединение на каждое сообщение — дорого; (б) bidi-stream даёт естественный "актор" на дрон — один горутина на чтение, одна на запись, простая модель конкурентности.
+
+Discovery: дрон подключается **к Dispatcher** (dial-out). **Drone Simulator — gRPC client, Dispatcher — gRPC server.** В режиме A (модули 6–7): `DISPATCHER_ADDR=localhost:50051`. K8s Service — с модуля 8.
+
+### Типы RPC в gRPC (шпаргалка)
+
+| Тип | Пример | В курсе |
+|---|---|---|
+| Unary | `Ping` | опционально в proto |
+| Server stream | сервер шлёт много | не используем |
+| Client stream | клиент шлёт много | не используем |
+| **Bidi stream** | `Connect` | **основной** — телеметрия + команды |
+
+### Protobuf: field numbers и oneof
+
+- Номера полей (`string drone_id = 1`) **никогда не переиспользуй** после релиза — только добавляй новые.
+- `oneof payload` — в Go генерируется как интерфейс-обёртка (`DroneMessage_Telemetry`, `DroneMessage_Hello`).
+- Сообщения в stream: `Telemetry` (не `TelemetryUpdate`), команды: `Mission`, `ReturnToBase`, `Ack`.
+
+### Go ↔ Python (grpcio)"""
+
+new_theory = """## Модуль 6. gRPC-протокол Dispatcher ↔ Drone
+
+### Теория
+
+Ты выбрал gRPC для коммуникации Dispatcher↔Drone — это правильный выбор: связь долгоживущая, двунаправленная (дрон должен и получать команды, и постоянно слать телеметрию), и внутри кластера (сервис-сервис), где нет смысла платить накладные расходы REST/JSON.
+
+В [модуле 5](#модуль-5-dispatcher-service-назначение-дронов-заказам) интерфейс `DroneLink` был **заглушкой** — `SendMission` только логировал. Здесь ты реализуешь настоящий транспорт. В [модуле 7](#модуль-7-drone-simulator-service-физика-батарея-состояние) симулятор станет **gRPC-клиентом**, который держит stream и шлёт `Telemetry` каждый тик. Полный контракт — [Приложение C](#приложение-c-grpc-все-сообщения-и-сценарии).
+
+#### gRPC vs REST: когда что
+
+| | REST (FastAPI, модуль 2) | gRPC (этот модуль) |
+|---|---|---|
+| **Транспорт** | HTTP/1.1, текстовый JSON | HTTP/2, бинарный protobuf |
+| **Контракт** | OpenAPI / Pydantic | `.proto` → сгенерированные стабы |
+| **Стили вызова** | request → response | 4 типа RPC, включая stream |
+| **Типичный клиент** | браузер, внешний API | сервис ↔ сервис внутри кластера |
+| **Отладка** | curl, Swagger UI | `grpcurl`, `protoc --decode` |
+
+**Почему не REST для Dispatcher↔Drone?** Непрерывная телеметрия (polling дорог), двунаправленность по одному TCP (HTTP/2 multiplexing), компактность protobuf (~3–10× меньше JSON), строгий контракт в `.proto`.
+
+#### Стек gRPC: TCP → HTTP/2 → gRPC frame → protobuf bytes
+
+Когда дрон шлёт `Telemetry`, данные проходят четыре слоя:
+
+```
+  DroneMessage{Telemetry}          ← Go/Python struct
+           │
+           ▼ marshal
+  protobuf bytes                   ← wire format (теги + значения)
+           │
+           ▼ gRPC framing
+  [compressed-flag][length][data]  ← LENGTH_PREFIXED в HTTP/2 DATA frame
+           │
+           ▼ HTTP/2
+  stream ID + HEADERS + DATA       ← один TCP — много stream'ов
+           │
+           ▼ TCP
+  socket :50051                    ← keepalive ping держит соединение
+```
+
+| Слой | Что ломается | Симптом |
+|---|---|---|
+| **TCP** | firewall, NAT timeout | `connection refused`, обрыв через 60–120 с |
+| **HTTP/2** | proxy без h2 | `GOAWAY`, `stream terminated` |
+| **gRPC frame** | несовместимая версия | `protocol error` |
+| **protobuf** | breaking change в `.proto` | поля «пустые» / мусор |
+
+#### Protobuf wire format: теги и wire types
+
+На проводе — последовательность **key-value пар**. Тег = `(field_number << 3) | wire_type`:
+
+```
+wire type 0 — Varint     (int32, int64, bool, enum)
+wire type 1 — 64-bit     (fixed64, double)
+wire type 2 — Length-delimited (string, bytes, message, packed repeated)
+wire type 5 — 32-bit     (fixed32, float)
+```
+
+Пример `Telemetry` с `pos_x = 1.5`, `battery_pct = 78`:
+
+```proto
+message Telemetry {
+  double pos_x = 1;      // tag 0x09 (field 1, wire type 1)
+  int32 battery_pct = 3; // tag 0x18 (field 3, wire type 0)
+}
+```
+
+На проводе (hex):
+
+```
+09 33 33 33 33 33 33 F3 3F   ← double 1.5
+18 4E                        ← varint 78
+```
+
+Поле `pos_y = 2` **отсутствует** — ноль байт (не `null`). Неизвестный тег старый клиент **пропускает** — основа обратной совместимости.
+
+```bash
+echo -n '\\x09\\x33\\x33\\x33\\x33\\x33\\x33\\xf3\\x3f\\x18\\x4e' | \\
+  protoc --decode=drone.v1.Telemetry proto/drone/v1/drone.proto
+```
+
+#### Эволюция proto: reserved fields
+
+| Правило | Зачем |
+|---|---|
+| Номера полей **никогда не переиспользуй** | silent corruption на старых клиентах |
+| Только **добавляй** поля с новыми номерами | forward compatibility |
+| `reserved N` после удаления | номер «сожжён» навсегда |
+| `oneof payload` | discriminated union — одна ветка за раз |
+
+```proto
+message Telemetry {
+  reserved 6, 7;
+  reserved "old_altitude";
+  double pos_x = 1;
+  double altitude_m = 8;     // ✅ новый номер
+}
+```
+
+**Rollout:** (1) `.proto` + codegen → (2) deploy **сервер** → (3) rolling update **клиентов**.
+
+#### Четыре типа RPC в gRPC
+
+```
+Unary:          client ──1 req──> server ──1 resp──> client
+Server stream:  client ──1 req──> server ──N resp──> client
+Client stream:  client ──N req──> server ──1 resp──> client
+Bidi stream:    client <──N req / N resp──> server    ← Connect
+```
+
+| Тип | В курсе |
+|---|---|
+| Unary | опционально (`Ping`) |
+| Server / Client stream | не используем |
+| **Bidi stream** | **`Connect`** — телеметрия + команды |
+
+Unary для телеметрии = новый RPC на каждый тик — дорого. Bidi — один долгоживущий канал, порядок сообщений гарантирован.
+
+#### Bidirectional streaming: Connect
+
+```
+  Drone (client)                    HTTP/2              Dispatcher (server)
+       │════ Connect(stream, stream) ═══════════════════│
+       │──── DroneMessage{Hello} ─────────────────────>│
+       │<─── DispatcherMessage{Ack} ────────────────────│
+       │──── DroneMessage{Telemetry} ── (каждые 500ms) ─>│
+       │<─── DispatcherMessage{Mission} ────────────────│
+       │──── DroneMessage{MissionEvent} ────────────────>│
+```
+
+**Discovery:** дрон dial-out к Dispatcher. Режим A: `DISPATCHER_ADDR=localhost:50051`. K8s — с [модуля 8](#модуль-8-kubernetes-деплой-всей-системы-в-kind).
+
+#### Паттерн reader/writer
+
+`Connect` блокируется, пока stream жив. `Recv()` и `Send()` — блокирующие → **две горутины** + `chan`:
+
+```
+  gRPC stream ◄── reader: Recv() → registry
+              └── writer: chan ← SendMission() → Send()
+```
+
+При обрыве: `UnregisterConnection`, заказ → `pending`, клиент — exponential backoff reconnect.
+
+#### Дизайн RPC для флота дронов
+
+**1. `drone_id` в каждом `DroneMessage`** — даже внутри привязанного stream (reconnect, баги writer'а):
+
+```go
+if in.DroneId != "" && in.DroneId != droneID {
+    return status.Errorf(codes.InvalidArgument, "drone_id mismatch")
+}
+```
+
+**2. Идемпотентность `Mission` по `order_id`** — retry Assigner и reconnect могут прислать дубликат:
+
+```go
+if d.activeOrderID == m.OrderId { return } // уже выполняем
+```
+
+**3. At-least-once при reconnect:**
+
+| Сообщение | Гарантия | Дедуп |
+|---|---|---|
+| `Telemetry` | at-most-once OK | нет |
+| `Mission` | at-least-once | по `order_id` на дроне |
+| `MissionEvent` | at-least-once | идемпотентный consumer в Backend |
+
+При reconnect того же `drone_id` Dispatcher **заменяет** старый `outbound` channel.
+
+#### Два уровня ошибок: gRPC status vs MissionEvent
+
+```
+  Уровень 1 — gRPC (транспорт)     Уровень 2 — приложение (proto)
+  codes.InvalidArgument              MissionEvent{event_type: "failed"}
+  codes.Unavailable                  Telemetry{status: "broken"}
+  stream.Recv() → error
+```
+
+| Уровень | Когда | Пример |
+|---|---|---|
+| **gRPC status** | протокол нарушен, канал умер | `expected Hello first` |
+| **MissionEvent** | бизнес-сбой полёта | `failed` + `detail: "low_battery"` |
+
+```go
+// ❌ бизнес-ошибка не должна рвать stream
+return status.Error(codes.FailedPrecondition, "battery dead")
+
+// ✅ stream жив → Kafka
+stream.Send(&dronepb.DroneMessage{Payload: &dronepb.DroneMessage_MissionEvent{...}})
+```
+
+Полная таблица кодов с колонкой retry — [Приложение C](#приложение-c-grpc-все-сообщения-и-сценарии).
+
+#### Чеклист «понял теорию»
+
+- [ ] Нарисовать стек TCP → HTTP/2 → gRPC frame → protobuf bytes
+- [ ] Объяснить, почему `Connect` — bidi, а не unary × N
+- [ ] Прочитать hex-тег: `(field_number << 3) | wire_type`
+- [ ] Различить `codes.Unavailable` и `MissionEvent{failed}`
+- [ ] Описать reader/writer + `chan` между Assigner и stream
+- [ ] Объяснить `drone_id` в каждом сообщении и идемпотентность `Mission`
+- [ ] Знать: `Telemetry` at-most-once, `Mission` at-least-once с дедупом
+
+### Go ↔ Python (grpcio)"""
+
+if old_theory not in text:
+    raise SystemExit("Module 6 theory block not found")
+text = text.replace(old_theory, new_theory, 1)
+
+# --- Module 6 deadlines replacement ---
+old_deadlines = """### gRPC metadata и deadlines
+
+Dispatcher может передать `trace_id` в metadata при ответе; дрон читает при необходимости:
+
+```go
+// server interceptor (Dispatcher)
+func UnaryLoggingInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+    return handler(ctx, req)
+}
+
+// для stream: при SendMission добавь deadline на уровне бизнес-логики
+ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+defer cancel()
+```"""
+
+new_deadlines = """### gRPC metadata и deadlines на stream
+
+В `Connect` нет unary-вызовов — deadline вешают на **контекст stream'а** или отдельную операцию.
+
+**1. Deadline на весь stream (graceful shutdown):**
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+defer cancel()
+stream, err := stub.Connect(ctx)
+```
+
+**2. Deadline на ожидание `Hello` (сервер):**
+
+```go
+func (s *droneLinkServer) Connect(stream dronepb.DroneLink_ConnectServer) error {
+    ctx, cancel := context.WithTimeout(stream.Context(), 10*time.Second)
+    defer cancel()
+
+    helloCh := make(chan *dronepb.DroneMessage, 1)
+    go func() {
+        msg, err := stream.Recv()
+        if err != nil { return }
+        helloCh <- msg
+    }()
+
+    select {
+    case first := <-helloCh:
+        _ = first // обработка Hello...
+    case <-ctx.Done():
+        return status.Error(codes.DeadlineExceeded, "Hello not received in 10s")
+    }
+}
+```
+
+**3. Timeout на `SendMission`** — уже в коде: `select` + `time.After(time.Second)` на запись в `outbound`.
+
+**Metadata** для `trace_id` (не для тела сообщения):
+
+```go
+md, _ := metadata.FromIncomingContext(stream.Context())
+traceID := md.Get("x-trace-id")
+ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs("x-trace-id", traceID))
+```
+
+> На живом дроне stream **без** deadline; ограничивай `Hello`, `SendMission`, shutdown.
+
+### Отладка: `protoc --decode`
+
+`grpcurl` не вызывает bidi `Connect` интерактивно — для разбора байт:
+
+```bash
+printf '\\x09\\x33\\x33\\x33\\x33\\x33\\x33\\xf3\\x3f\\x18\\x4e' | \\
+  protoc --decode=drone.v1.Telemetry proto/drone/v1/drone.proto
+protoc --decode=drone.v1.DroneMessage proto/drone/v1/drone.proto < capture.bin
+protoc --encode=drone.v1.Mission proto/drone/v1/drone.proto <<'EOF'
+order_id: "550e8400-e29b-41d4-a716-446655440000"
+pickup_x: 10.5
+pickup_y: 20.0
+weight_g: 500
+EOF
+```
+
+В Go на dev:
+
+```go
+b, _ := proto.Marshal(msg)
+log.Debug("wire", "hex", hex.EncodeToString(b))
+```
+
+Цепочка: лог hex → `protoc --decode` → сверка с `.proto` → если поля пустые, ищи breaking change в номерах."""
+
+if old_deadlines not in text:
+    raise SystemExit("Module 6 deadlines block not found")
+text = text.replace(old_deadlines, new_deadlines, 1)
+
+# --- Appendix C header replacement ---
+old_app_c = """## Приложение C. gRPC: все сообщения и сценарии
+
+Полный `proto/drone/v1/drone.proto` (канонический — копируй отсюда):"""
+
+new_app_c = """## Приложение C. gRPC: все сообщения и сценарии
+
+**Когда открывать:** [модуль 6](#модуль-6-grpc-протокол-dispatcher--drone), [модуль 7](#модуль-7-drone-simulator-service-физика-батарея-состояние), при ошибках «дрон не подключается» / «Mission не дошла». Канонический контракт Dispatcher (server) ↔ Drone Simulator (client).
+
+**Как читать:** proto → стек/wire format → жизненный цикл → два уровня ошибок → коды с retry → эволюция proto → reconnect → отладка.
+
+### Стек gRPC (справочник)
+
+```
+TCP socket (:50051)
+    └── HTTP/2 connection (SETTINGS, PING keepalive)
+            └── HTTP/2 stream (stream ID на каждый RPC)
+                    └── gRPC frames (5-byte header + protobuf body)
+                            └── protobuf message bytes
+```
+
+### Protobuf wire format (шпаргалка)
+
+| Wire type | Типы в `.proto` |
+|---|---|
+| 0 Varint | `int32`, `int64`, `bool`, `enum` |
+| 1 64-bit | `fixed64`, `double` |
+| 2 Length-delimited | `string`, `bytes`, `message`, `packed repeated` |
+| 5 32-bit | `fixed32`, `float` |
+
+**Тег:** `(field_number << 3) | wire_type`. `battery_pct = 78` в поле `3` → `18 4E` на проводе.
+
+```bash
+protoc --decode=drone.v1.DroneMessage proto/drone/v1/drone.proto < capture.bin
+protoc --encode=drone.v1.Mission proto/drone/v1/drone.proto <<'EOF'
+order_id: "order-uuid"
+pickup_x: 12.0
+pickup_y: 34.0
+weight_g: 800
+EOF
+```
+
+Полный разбор с hex — [модуль 6](#модуль-6-grpc-протокол-dispatcher--drone).
+
+Полный `proto/drone/v1/drone.proto` (канонический — копируй отсюда):"""
+
+if old_app_c not in text:
+    raise SystemExit("Appendix C header not found")
+text = text.replace(old_app_c, new_app_c, 1)
+
+# --- Appendix C after lifecycle diagram ---
+old_lifecycle_tail = """     |---- DroneMessage{Telemetry} ----------->|  returning → charging
+```
+
+### Расширенный proto (добавь в задании модуля 6)"""
+
+new_lifecycle_tail = """     |---- DroneMessage{Telemetry} ----------->|  returning → charging
+```
+
+### Два уровня ошибок (канон)
+
+| Слой | Механизм | Retry |
+|---|---|---|
+| **Транспорт (gRPC)** | `status.Code` на `Recv`/`Send` | см. таблицу кодов |
+| **Приложение (proto)** | `MissionEvent`, `Telemetry.status` | бизнес-логика M5/M7 |
+
+**gRPC-ошибка** → reconnect, заказ в `pending`. **MissionEvent `failed`** → Kafka, stream **не** закрывать.
+
+```go
+case *dronepb.DroneMessage_MissionEvent:
+    if err := s.reg.HandleMissionEvent(droneID, p.MissionEvent); err != nil {
+        log.Error("kafka publish failed", "err", err) // retry Kafka, stream оставь
+    }
+```
+
+### Сценарии reconnect и at-least-once
+
+```
+t=0   Connect OK
+t=10  TCP reset → UnregisterConnection, заказ → pending
+t=12  Drone: backoff, новый Connect + Hello
+t=14  Dispatcher шлёт Mission (тот же order_id) → дрон: if activeOrderID == order_id → skip
+```
+
+| Сообщение | Семантика | Дедуп |
+|---|---|---|
+| `Hello` | один раз на сессию | замена channel по `drone_id` |
+| `Telemetry` | at-most-once | — |
+| `Mission` | at-least-once | `order_id` |
+| `MissionEvent` | at-least-once | Backend consumer |
+
+**`drone_id` в каждом `DroneMessage`** — обязательно.
+
+### Расширенный proto (добавь в задании модуля 6)"""
+
+if old_lifecycle_tail not in text:
+    raise SystemExit("Appendix C lifecycle tail not found")
+text = text.replace(old_lifecycle_tail, new_lifecycle_tail, 1)
+
+# --- Appendix C status codes replacement ---
+old_codes = """### Коды gRPC ошибок
+
+| codes | Когда |
+|---|---|
+| `InvalidArgument` | не Hello первым |
+| `Unavailable` | реестр перегружен |
+| `Canceled` | shutdown сервера |
+
+---"""
+
+new_codes = """### Эволюция proto: безопасные изменения
+
+| Изменение | Breaking? |
+|---|---|
+| Новое поле с новым номером | нет |
+| `reserved N` после удаления | — (обязательно) |
+| Смена типа поля N | **да** |
+| Переименование в `.proto` | нет (на проводе только номер) |
+
+```proto
+message Telemetry {
+  reserved 6;
+  double pos_x = 1;
+  double altitude_m = 7;
+  double speed_mps = 8;
+}
+```
+
+Rollout: server → clients (rolling update).
+
+### Коды gRPC ошибок (полная таблица)
+
+| Code | Когда в DroneLink | Retry? | Действие клиента | Действие сервера |
+|---|---|---|---|---|
+| `OK` | — | — | — | — |
+| `Canceled` | shutdown / `ctx.Done()` | нет | выход | graceful stop |
+| `Unknown` | баг в handler | да | backoff reconnect | alert |
+| `InvalidArgument` | не Hello первым, `drone_id` mismatch | **нет** | исправить протокол | закрыть stream |
+| `DeadlineExceeded` | Hello timeout | да | reconnect | лог |
+| `NotFound` | — | — | — | — |
+| `AlreadyExists` | — | — | — | — |
+| `PermissionDenied` | mTLS stretch | нет | проверить certs | — |
+| `ResourceExhausted` | слишком много дронов | да + backoff | backoff | scale |
+| `FailedPrecondition` | — | нет | — | **не для бизнес-ошибок** → `MissionEvent` |
+| `Aborted` | — | да | retry | — |
+| `OutOfRange` | — | нет | — | — |
+| `Unimplemented` | старый сервер | нет | обновить сервер | — |
+| `Internal` | panic | да | reconnect | fix bug |
+| `Unavailable` | Dispatcher restart | **да** | backoff reconnect | readiness probe |
+| `DataLoss` | — | нет | — | — |
+| `Unauthenticated` | mTLS stretch | нет | credentials | — |
+
+**Правило retry:** backoff при `Unavailable`, `DeadlineExceeded`, `ResourceExhausted`, `Internal`, обрыве `Recv`. **Не** retry при `InvalidArgument`.
+
+```go
+st, ok := status.FromError(err)
+if ok && st.Code() == codes.InvalidArgument {
+    log.Fatal("protocol bug", "msg", st.Message())
+}
+```
+
+### Отладка без dronesim
+
+| Инструмент | Что проверяет | Ограничение |
+|---|---|---|
+| `grpcurl list` | сервер + reflection | bidi не вызвать |
+| `grpcurl describe drone.v1.DroneLink` | сигнатура RPC | — |
+| `protoc --decode` / `--encode` | байты protobuf | нужен `.proto` |
+| `hex.EncodeToString(proto.Marshal(msg))` | dev-дамп | только dev |
+
+```bash
+grpcurl -plaintext localhost:50051 describe drone.v1.DroneMessage
+xxd -r -p telemetry.hex > /tmp/t.bin
+protoc --decode=drone.v1.Telemetry proto/drone/v1/drone.proto < /tmp/t.bin
+```
+
+### Чеклист «контракт согласован»
+
+- [ ] Удалённые поля — в `reserved`; номера не переиспользованы
+- [ ] `drone_id` в корне каждого `DroneMessage`
+- [ ] Бизнес-сбои → `MissionEvent`, не gRPC `FailedPrecondition`
+- [ ] Dispatcher и dronesim из **одного** `drone.proto`
+- [ ] `Mission` идемпотентна по `order_id`
+- [ ] Reconnect: `Hello` заменяет channel, заказ → `pending`
+- [ ] `MissionEvent.event_type` совпадает с Kafka ([Приложение B](#приложение-b-kafka-топики-события-заголовки))
+
+---"""
+
+if old_codes not in text:
+    raise SystemExit("Appendix C codes block not found")
+text = text.replace(old_codes, new_codes, 1)
+
+path.write_text(text, encoding="utf-8")
+print("OK: all replacements applied")
+PYEOF
