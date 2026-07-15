@@ -187,6 +187,14 @@ func main() {
 ```""",
     ),
     (
+        'if errors.Is(err, sql.ErrNoRows) {  //',
+        """```go
+if errors.Is(err, sql.ErrNoRows) {
+    // это именно "не найдено", а не любая другая ошибка БД
+}
+```""",
+    ),
+    (
         'protected.HandleFunc("GET /api/v1/users/me"',
         """```go
 func NewRouter(d Deps) http.Handler {

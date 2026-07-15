@@ -66,6 +66,8 @@ export function parseCourse(markdown: string): Episode[] {
 
       if (currentModule) {
         currentModule.contentEnd = i;
+        const lastChild = currentModule.children.at(-1);
+        if (lastChild) lastChild.contentEnd = i;
       }
 
       const id = slugify(title);

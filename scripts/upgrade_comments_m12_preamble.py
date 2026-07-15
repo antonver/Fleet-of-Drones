@@ -184,6 +184,11 @@ PREAMBLE_KEEP: frozenset[str] = frozenset(
         "продление сессии: refresh access-токена",
         "ошибка, если API вернул 4xx/5xx",
         "HTTP-запрос к Open-Meteo",
+        "событие пришло раньше",
+        "сработал таймер — раньше остальных",
+        "*Counter — мутирует оригинал (как self в Python)",
+        "Counter — получает копию, безопасно для чтения",
+        "%w оборачивает err, не теряя его",
     }
 )
 
@@ -715,13 +720,16 @@ def verify_utf8(path: Path) -> None:
     path.read_text(encoding="utf-8")
 
 
+CORRUPTION_MARKER = 'export PATH="$P\n'
+
+
 def main() -> int:
     if not COURSE.exists():
         print(f"ERROR: not found: {COURSE}", file=sys.stderr)
         return 1
 
     # Repair truncated fences if a prior buggy run damaged the file.
-    if 'export PATH="$P' in COURSE.read_text(encoding="utf-8"):
+    if CORRUPTION_MARKER in COURSE.read_text(encoding="utf-8"):
         repair = ROOT / "scripts" / "repair_truncated_fences.py"
         if repair.exists():
             import importlib.util
